@@ -28,6 +28,7 @@ PRIOR_TILE_ELEMENTS = pl.dynamic("PRIOR_TILE_ELEMENTS")
 INPUT_TILE_ELEMENTS = pl.dynamic("INPUT_TILE_ELEMENTS")
 NZ_TILE_ELEMENTS = pl.dynamic("NZ_TILE_ELEMENTS")
 SUM_ELEMENTS = pl.dynamic("SUM_ELEMENTS")
+SCALE_ELEMENTS = pl.dynamic("SCALE_ELEMENTS")
 
 # model config
 D = M.hidden_size
@@ -635,16 +636,18 @@ def _produce_post_block(
 @pl.jit.inline(auto_scope=False)
 def _quantize_groups(
     y: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
+    quant: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.INT8, pl.Mem.Vec],
+    sf: pl.Tile[[SCALE_ELEMENTS], pl.UINT16, pl.Mem.Vec], sf_start: pl.Scalar[pl.INDEX],
     TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr, ROW_MAJOR: pl.constexpr, GROUPS: pl.constexpr, ROWS_PER_BATCH: pl.constexpr,
 ):
     """Find BF16 maxima, compute a batch of power-of-two scales and quantize the same values."""
     y = pl.reshape(y, [TILE_ROWS * TILE_HIDDEN])
-    quant = pl.create_tile([TILE_ROWS * TILE_HIDDEN], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+    quant = pl.reshape(quant, [TILE_ROWS * TILE_HIDDEN])
     words = pl.reinterpret_view(quant, pl.UINT32, shape=[TILE_ROWS * TILE_HIDDEN // 4])
     if ROW_MAJOR:
-        sf = pl.create_tile([TILE_ROWS * ((TILE_HIDDEN + 1023) // 1024 * 16)], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+        sf = pl.reshape(sf, [TILE_ROWS * ((TILE_HIDDEN + 1023) // 1024 * 16)])
     else:
-        sf = pl.create_tile([TILE_HIDDEN // 64 * 16], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+        sf = pl.reshape(sf, [TILE_HIDDEN // 64 * 16])
     # Each block of 32 values has its own scale. Reuse the maxima buffer for the inverse scales.
     peaks = pl.create_tile([TILE_ROWS * TILE_HIDDEN // 32], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
@@ -683,7 +686,7 @@ def _quantize_groups(
                     pair_offset = row * ROWS_PER_BATCH * ((TILE_HIDDEN + 1023) // 1024 * 16) + band * (GROUPS // 2)
                     _codes = pl.reg.store(sf, pair_offset, packed)
                 else:
-                    _codes = pl.reg.scatter(sf, idx, packed, pairs, base_offset=band * GROUPS * 8 + row)
+                    _codes = pl.reg.scatter(sf, idx, packed, pairs, base_offset=band * GROUPS * 8 + sf_start + row)
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
         for chunk in pl.hardware_loop(TILE_ROWS * TILE_HIDDEN // 256):
@@ -693,7 +696,6 @@ def _quantize_groups(
             scaled = pl.reg.convert(pl.reg.mul(norm, reciprocal), dtype=pl.FP32)
             fp8 = pl.reg.convert(scaled, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
             _payload = pl.reg.store(words, chunk * 64, pl.reg.interpret_cast(fp8, dtype=pl.UINT32))
-    return quant, sf
 
 
 @pl.jit.inline(auto_scope=False)
@@ -701,50 +703,68 @@ def _norm_hidden_tile(
     y: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
     values: pl.Tile[[INPUT_TILE_ELEMENTS], pl.FP32, pl.Mem.Vec],
     gain: pl.Tile[[PRIOR_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
-    normalized: pl.Tensor,
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-    first: pl.Scalar[pl.INDEX],
-    depth: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
-    TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr, ROW_MAJOR: pl.constexpr, scale_column: pl.Scalar[pl.INDEX],
-    SPLITS: pl.constexpr, INV_ROWS: pl.constexpr,
+    TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr,
+    SPLITS: pl.constexpr, INV_ROWS: pl.constexpr, inv_start: pl.Scalar[pl.INDEX],
 ):
-    """Normalize resident activations and emit BF16, MXFP8 and shared exponents."""
+    """Apply the inverse RMS norm and gain to BF16 activations in place."""
     y = pl.reshape(y, [TILE_ROWS * TILE_HIDDEN])
-    inverse = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    values = pl.reshape(values, [SPLITS * INV_ROWS])
+    if SPLITS == 1:
+        inverse = pl.reshape(values, [64])
+    else:
+        inverse = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        values = pl.reshape(values, [SPLITS * INV_ROWS])
     gain = pl.reshape(gain, [TILE_HIDDEN])
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
-        inv_mask = pl.reg.full_mask(lanes=INV_ROWS)
-        total = pl.reg.load(values, 0, lanes=INV_ROWS)
-        for part in pl.unroll(SPLITS - 1):
-            total = pl.reg.add(total, pl.reg.load(values, (part + 1) * INV_ROWS, lanes=INV_ROWS), inv_mask)
-        mean = pl.reg.adds(pl.reg.muls(total, 1.0 / D, inv_mask), NORM_EPS, inv_mask)
-        one = pl.reg.broadcast(1.0, lanes=INV_ROWS, dtype=pl.FP32)
-        rms_inv = pl.reg.sqrt(pl.reg.div(one, mean, inv_mask), inv_mask)
-        _inv = pl.reg.store(inverse, 0, rms_inv, inv_mask)
-        pl.reg.mem_bar("VST_VLD")
+        if SPLITS != 1:
+            inv_mask = pl.reg.full_mask(lanes=INV_ROWS)
+            total = pl.reg.load(values, 0, lanes=INV_ROWS)
+            for part in pl.unroll(SPLITS - 1):
+                total = pl.reg.add(total, pl.reg.load(values, (part + 1) * INV_ROWS, lanes=INV_ROWS), inv_mask)
+            mean = pl.reg.adds(pl.reg.muls(total, 1.0 / D, inv_mask), NORM_EPS, inv_mask)
+            one = pl.reg.broadcast(1.0, lanes=INV_ROWS, dtype=pl.FP32)
+            rms_inv = pl.reg.sqrt(pl.reg.div(one, mean, inv_mask), inv_mask)
+            _inv = pl.reg.store(inverse, 0, rms_inv, inv_mask)
+            pl.reg.mem_bar("VST_VLD")
         mask = pl.reg.full_mask(lanes=64)
         for batch in pl.hardware_loop(TILE_ROWS // 2):
             for chunk in pl.hardware_loop(TILE_HIDDEN // 64):
                 g = pl.reg.convert(pl.reg.load(gain, chunk * 64, lanes=64), dtype=pl.FP32)
                 for part in pl.unroll(2):
                     row = batch * 2 + part
-                    scalar = pl.reg.broadcast(pl.reg.load(inverse, row, lanes=1), lanes=64, dtype=pl.FP32)
+                    scalar = pl.reg.broadcast(pl.reg.load(inverse, inv_start + row, lanes=1), lanes=64, dtype=pl.FP32)
                     element = row * TILE_HIDDEN + chunk * 64
                     v = pl.reg.convert(pl.reg.load(y, element, lanes=64), dtype=pl.FP32)
                     v = pl.reg.mul(pl.reg.mul(v, scalar, mask), g, mask)
                     rounded = pl.reg.convert(v, dtype=pl.BF16, rounding="R", saturate=False)
                     _norm = pl.reg.store(y, element, rounded)
+    return y
+
+
+@pl.jit.inline(auto_scope=False)
+def _store_norm_tile(
+    y: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
+    quant: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.INT8, pl.Mem.Vec],
+    sf: pl.Tile[[SCALE_ELEMENTS], pl.UINT16, pl.Mem.Vec], sf_start: pl.Scalar[pl.INDEX],
+    normalized: pl.Tensor,
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    first: pl.Scalar[pl.INDEX],
+    depth: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+    TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr, ROW_MAJOR: pl.constexpr, scale_column: pl.Scalar[pl.INDEX],
+    STORE_COLUMNS: pl.constexpr,
+):
+    """Quantize normalized activations and emit the payload and its exponents."""
+    y = pl.reshape(y, [TILE_ROWS * TILE_HIDDEN])
     # Each exponent covers 32 values. Whole 1024-column bands have no row padding,
     # so row-major scales can be batched across rows. Column-major scales scatter by token.
     if ROW_MAJOR and TILE_HIDDEN % 1024 == 0:
-        quant, sf = _quantize_groups(y, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 64, TILE_ROWS)
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 64, TILE_ROWS)
     elif TILE_HIDDEN % 1024 == 0:
-        quant, sf = _quantize_groups(y, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 32, 1)
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 32, 1)
     else:
-        quant, sf = _quantize_groups(y, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 8, 1)
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 8, 1)
+    quant = pl.reshape(quant, [TILE_ROWS * TILE_HIDDEN])
     pl.store(pl.set_validshape(pl.reshape(y, [TILE_ROWS, TILE_HIDDEN]), active, TILE_HIDDEN), [first, depth], normalized)
     if ROW_MAJOR:
         payload_rows = pl.tensor.view(payload, [active * D], offsets=[first * D])
@@ -753,14 +773,17 @@ def _norm_hidden_tile(
         pl.store(pl.set_validshape(payload_bytes, active, TILE_HIDDEN), [0, depth], payload_view)
         scale_rows = pl.tensor.view(scales, [active * HC_MX_SCALE_GROUPS], offsets=[first * HC_MX_SCALE_GROUPS])
         scales_view = pl.tensor.view(scale_rows, [active, HC_MX_SCALE_GROUPS])
-        scale_bytes = pl.reinterpret_view(sf, pl.UINT8, shape=[TILE_ROWS, (TILE_HIDDEN + 1023) // 1024 * 32])
+        linear_sf = pl.reshape(sf, [TILE_ROWS * ((TILE_HIDDEN + 1023) // 1024 * 16)])
+        scale_bytes = pl.reinterpret_view(linear_sf, pl.UINT8, shape=[TILE_ROWS, (TILE_HIDDEN + 1023) // 1024 * 32])
         scale_band = pl.tile.slice(scale_bytes, [TILE_ROWS, (TILE_HIDDEN + 1023) // 1024 * 32], [0, 0], valid_shape=[active, TILE_HIDDEN // 32])
         pl.store(scale_band, [0, depth // 32], scales_view)
     else:
         fp8_tile = pl.reinterpret_view(quant, pl.FP8E4M3FN, shape=[TILE_ROWS, TILE_HIDDEN])
         pl.store(pl.set_validshape(fp8_tile, active, TILE_HIDDEN), [first, depth], payload)
-        scale_tile = pl.reinterpret_view(sf, pl.INT16, shape=[TILE_HIDDEN // 64, 16])
-        pl.store(pl.set_validshape(scale_tile, TILE_HIDDEN // 64, active), [depth // 64, scale_column + first], scales)
+        if STORE_COLUMNS:
+            flat = pl.reshape(sf, [TILE_HIDDEN // 64 * 16])
+            scale_tile = pl.reinterpret_view(flat, pl.INT16, shape=[TILE_HIDDEN // 64, 16])
+            pl.store(pl.set_validshape(scale_tile, TILE_HIDDEN // 64, active), [depth // 64, scale_column + first], scales)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -1147,6 +1170,10 @@ def _post_loaded_slab(
             )
         else:
             _preapply_slab(routes, prior, pre_tile, row_sums, words, slab, vf_rows, OUTPUT_ROWS, False, True, True)
+        if SPLITS <= PREFILL_PROJECT_SPLITS:
+            # Release the previous input slot to MTE2 before waiting for the Cube's L1 buffer.
+            produced = pl.set_validshape(pl.reshape(prior, [OUTPUT_ROWS, QUAD_HIDDEN_TILE]), active, QUAD_HIDDEN_TILE)
+            pl.store(produced, [first, offset], normalized, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
         packed: pl.Tile[[ROW_TILE, HC_MULT * QUAD_HIDDEN_TILE], pl.FP32, pl.MemRef("quad_nz"), pl.Mem.Vec,
             pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, compact=pl.CompactMode.row_plus_one),
         ] = pl.create_tile([ROW_TILE, HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
@@ -1176,11 +1203,9 @@ def _post_loaded_slab(
             _preapply_slab(routes, prior, pre_tile, row_sums, words1, slab, vf_rows, OUTPUT_ROWS, False, False, False)
         else:
             _preapply_slab(routes, prior, pre_tile, row_sums, words1, slab, vf_rows, OUTPUT_ROWS, False, True, False)
-    # Post has consumed the previous values. Reuse their UB slot for the BF16 activations.
-    produced = pl.set_validshape(pl.reshape(prior, [OUTPUT_ROWS, QUAD_HIDDEN_TILE]), active, QUAD_HIDDEN_TILE)
-    if SPLITS == 1:
-        pl.store(produced, [first, offset], normalized, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
-    else:
+    if SPLITS > PREFILL_PROJECT_SPLITS:
+        # On short split-K tasks the L1 handoff takes priority over the activation store.
+        produced = pl.set_validshape(pl.reshape(prior, [OUTPUT_ROWS, QUAD_HIDDEN_TILE]), active, QUAD_HIDDEN_TILE)
         pl.store(produced, [first, offset], normalized)
 
 
@@ -1229,19 +1254,24 @@ def _post_slab(
     if SPLITS == 1:
         # A full-width task visits 16 slabs. Add their RMS and HC sums across
         # all tokens in slab order to avoid scalar updates inside the hot loop.
-        packed_sums = pl.create_tile([SLAB_STATS], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        # Keep both inverse norms in UB. The mixer reads the first 16 entries
+        # and the two normalization tiles read the next eight entries each.
+        stats = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         with pl.reg_scope(auto_sync=False):
             pl.reg.mem_bar("VST_VLD")
-            full = pl.reg.full_mask(lanes=SLAB_STATS)
-            merged = pl.reg.load(row_sums, 0, lanes=SLAB_STATS)
+            full = pl.reg.full_mask(lanes=ROW_TILE)
+            rms = pl.reg.load(row_sums, 0, lanes=ROW_TILE)
+            hc = pl.reg.load(row_sums, ROW_TILE, lanes=ROW_TILE)
             for part in pl.hardware_loop(D // QUAD_HIDDEN_TILE - 1):
-                chunk = pl.reg.load(row_sums, (part + 1) * SLAB_STATS, lanes=SLAB_STATS)
-                merged = pl.reg.add(merged, chunk, full)
-            _sums = pl.reg.store(packed_sums, 0, merged)
-        target = pl.tensor.view(partials, [MIX_PAD + 3, rms_offset // MIX_PAD])
-        outgoing = pl.set_validshape(pl.reshape(packed_sums, [2, ROW_TILE]), 2, active)
-        pl.store(outgoing, [MIX_PAD, first], target)
+                rms = pl.reg.add(rms, pl.reg.load(row_sums, (part + 1) * SLAB_STATS, lanes=ROW_TILE), full)
+                hc = pl.reg.add(hc, pl.reg.load(row_sums, (part + 1) * SLAB_STATS + ROW_TILE, lanes=ROW_TILE), full)
+            one = pl.reg.broadcast(1.0, lanes=ROW_TILE, dtype=pl.FP32)
+            hc_var = pl.reg.adds(pl.reg.muls(hc, HC_DIM_INV, full), NORM_EPS, full)
+            rms_var = pl.reg.adds(pl.reg.muls(rms, 1.0 / D, full), NORM_EPS, full)
+            _inv = pl.reg.store(stats, 0, pl.reg.sqrt(pl.reg.div(one, hc_var, full), full))
+            _rms = pl.reg.store(stats, ROW_TILE, pl.reg.sqrt(pl.reg.div(one, rms_var, full), full))
     elif SHORT:
+        stats = row_sums
         target = pl.tensor.view(partials, [SPLITS, split_rows * MIX_PAD])
         sums = pl.reshape(row_sums, [2, 32])
         rm = pl.tile.slice(sums, [1, 32], [0, 0], valid_shape=[1, active])
@@ -1249,11 +1279,13 @@ def _post_slab(
         pl.store(rm, [split, rms_offset + first], target)
         pl.store(hc, [split, hc_offset + first], target)
     else:
+        stats = row_sums
         # Statistics immediately follow the projection, even when the output buffers have extra capacity.
         projection_rows = rms_offset // MIX_PAD
         target = pl.tensor.view(partials, [SPLITS * (MIX_PAD + 3), projection_rows])
         outgoing = pl.set_validshape(pl.reshape(row_sums, [2, 32]), 2, active)
         pl.store(outgoing, [split * (MIX_PAD + 3) + MIX_PAD, first], target)
+    return stats
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1379,7 +1411,7 @@ def _resident_norm(
     if SPLITS == WIDE_DECODE_SPLITS and ROW_MAJOR:
         # The final six-row tile of a 256-token wave owns only four rows.
         active = pl.min(TILE_ROWS, WIDE_DECODE_TOKENS - first)
-    elif SPLITS == 1 or CLIP:
+    elif CLIP:
         active = pl.min(TILE_ROWS, pl.tensor.dim(normalized, 0) - first)
     else:
         active = TILE_ROWS
@@ -1394,9 +1426,15 @@ def _resident_norm(
     raw = pl.load(normalized, [first, depth], [TILE_ROWS, TILE_HIDDEN],
                   valid_shape=[active, TILE_HIDDEN], target_memory=pl.Mem.Vec)
     y = pl.reshape(pl.set_validshape(raw, TILE_ROWS, TILE_HIDDEN), [TILE_ROWS * TILE_HIDDEN])
-    _norm_hidden_tile(
-        y, values, gain, normalized, payload, scales, first, depth, active,
-        TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, scale_column, SPLITS, INV_ROWS,
+    y = _norm_hidden_tile(y, values, gain, TILE_ROWS, TILE_HIDDEN, SPLITS, INV_ROWS, 0)
+    quant = pl.create_tile([TILE_ROWS * TILE_HIDDEN], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+    if ROW_MAJOR:
+        sf = pl.create_tile([TILE_ROWS * ((TILE_HIDDEN + 1023) // 1024 * 16)], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    else:
+        sf = pl.create_tile([TILE_HIDDEN // 64 * 16], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    _store_norm_tile(
+        y, quant, sf, 0, normalized, payload, scales, first, depth, active,
+        TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, scale_column, True,
     )
 
 
@@ -1405,10 +1443,9 @@ def _mix_coefficients_16(
     partials: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
     next_pre: pl.Tensor, next_post: pl.Tensor, next_comb: pl.Tensor,
     first: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
-    split_rows: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX], SPLITS: pl.constexpr,
+    split_rows: pl.Scalar[pl.INDEX], inverse: pl.Tile[[64], pl.FP32, pl.Mem.Vec], SPLITS: pl.constexpr,
 ):
     """Update the mixing coefficients for sixteen consecutive tokens."""
-    inverse = _stream_inverse(partials, first, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS)
     source = pl.tensor.view(partials, [SPLITS, split_rows * MIX_PAD])
     tile = pl.load(source, [0, first * MIX_PAD], [SPLITS, PREFILL_SPLIT_STRIDE], target_memory=pl.Mem.Vec)
     tile = pl.reshape(tile, [SPLITS * PREFILL_SPLIT_STRIDE])
@@ -1647,9 +1684,10 @@ def _wave_epilogue(
         pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
         mix_workers = blocks * 2 - norm_workers
         for band in pl.range(worker - norm_workers, mix_limit // PREFILL_MIX_ROWS, mix_workers):
+            inv = _stream_inverse(partials, band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS)
             _mix_coefficients_16(
                 partials, scale, base, next_pre, next_post, next_comb,
-                band * PREFILL_MIX_ROWS, rows, split_rows, hc_offset, SPLITS,
+                band * PREFILL_MIX_ROWS, rows, split_rows, inv, SPLITS,
             )
 
 
@@ -1783,24 +1821,41 @@ def _mega_mhc_wave_vector(
         padded_rows = tasks * (2 * ROW_TILE)
         rms_offset = padded_rows * MIX_PAD
         hc_offset = rms_offset + padded_rows
+        gain = pl.load(norm_weight, [0], [D], target_memory=pl.Mem.Vec)
         for task in pl.range(block, tasks, blocks):
             first = (2 * task + lane) * ROW_TILE
             if first < rows:
                 active = pl.min(ROW_TILE, rows - first)
-                _post_slab(
+                inverses = _post_slab(
                     previous, residual, pre, post, comb, next_residual, normalized, partials, first, active,
                     lane, 0, split_rows, rms_offset, hc_offset, ROW_TILE, 1, D, False,
                 )
                 # Only the mixing coefficients need the Cube result. Normalize while the last projection runs.
+                # Column-major scales from both 8-row tiles share one 16-row store.
+                if ROW_MAJOR:
+                    sf = pl.create_tile([NORM_ROW_TILE * ((D + 1023) // 1024 * 16)], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+                else:
+                    sf = pl.create_tile([D // 64 * ROW_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
                 for tile in pl.range((active + NORM_ROW_TILE - 1) // NORM_ROW_TILE):
-                    _resident_norm(
-                        normalized, payload, scales, norm_weight, partials, first // NORM_ROW_TILE + tile,
-                        padded_rows // NORM_ROW_TILE, split_rows, rms_offset, NORM_ROW_TILE, D, 1, ROW_MAJOR, 0, False,
-                        False, NORM_ROW_TILE,
+                    row = first + tile * NORM_ROW_TILE
+                    valid = pl.min(NORM_ROW_TILE, rows - row)
+                    raw = pl.load(normalized, [row, 0], [NORM_ROW_TILE, D],
+                                  valid_shape=[valid, D], target_memory=pl.Mem.Vec)
+                    y = pl.reshape(pl.set_validshape(raw, NORM_ROW_TILE, D), [NORM_ROW_TILE * D])
+                    y = _norm_hidden_tile(
+                        y, inverses, gain, NORM_ROW_TILE, D, 1, NORM_ROW_TILE, ROW_TILE + tile * NORM_ROW_TILE,
                     )
+                    quant = pl.create_tile([NORM_ROW_TILE * D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+                    _store_norm_tile(
+                        y, quant, sf, tile * NORM_ROW_TILE, normalized, payload, scales, row, 0, valid,
+                        NORM_ROW_TILE, D, ROW_MAJOR, 0, False,
+                    )
+                if not ROW_MAJOR:
+                    scale_tile = pl.reinterpret_view(sf, pl.INT16, shape=[D // 64, ROW_TILE])
+                    pl.store(pl.set_validshape(scale_tile, D // 64, active), [0, first], scales)
                 pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE2)
                 _mix_coefficients_16(
-                    partials, scale, base, next_pre, next_post, next_comb, first, rows, split_rows, hc_offset, 1,
+                    partials, scale, base, next_pre, next_post, next_comb, first, rows, split_rows, inverses, 1,
                 )
             else:
                 # The Cube consumes both panel signals even when the second lane has no output rows.
