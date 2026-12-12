@@ -33,7 +33,11 @@ from expert_routed import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
 )
 from input_pack import pack_x_hc
-from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe
+from decode_moe import (
+    BALANCED_ROUTING, REQUESTED_DRAFT_LOGICAL_EXPERTS,
+    initialize_balanced_routes, resolve_logical_experts,
+    route_decode_megamoe, route_decode_megamoe_eplb,
+)
 
 from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
@@ -45,6 +49,8 @@ from utils import forward_replay_weight_shapes
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("DSPARK_CONTEXT_T_DYN")
+PROJ_ROWS_DYN = pl.dynamic("DSPARK_PROJ_ROWS_DYN")
+PROJ_SCALE_ROWS_DYN = pl.dynamic("DSPARK_PROJ_SCALE_ROWS_DYN")
 
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS))
@@ -65,8 +71,11 @@ if _shape_options.runtime_dir and (
         _default_bank_size = _replay_qkv[1]
     if _replay_routed_w1 is not None:
         _default_packed = _replay_routed_w1[-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
-if _shape_options.draft_experts_per_rank <= 0 or EP_SIZE * _shape_options.draft_experts_per_rank < DSPARK_NUM_EXPERTS_PER_TOK:
-    _shape_parser.error("--draft-experts-per-rank must give at least draft TopK routed experts")
+if (
+    _shape_options.draft_experts_per_rank <= 0
+    or not DSPARK_NUM_EXPERTS_PER_TOK <= EP_SIZE * _shape_options.draft_experts_per_rank <= 1024
+):
+    _shape_parser.error("--draft-experts-per-rank must give between draft TopK and 1024 routed physical slots")
 
 
 # model config
@@ -87,10 +96,10 @@ DRAFT_WEIGHT_BANK_SIZE = _shape_options.draft_weight_bank_size or _default_bank_
 if DRAFT_WEIGHT_BANK_SIZE not in (1, DSPARK_DRAFT_LAYERS):
     _shape_parser.error(f"draft weight bank size must be 1 or {DSPARK_DRAFT_LAYERS}")
 N_LOCAL_EXPERTS = _shape_options.draft_experts_per_rank
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
+TOPK = DSPARK_NUM_EXPERTS_PER_TOK
+N_EXPERTS = resolve_logical_experts(REQUESTED_DRAFT_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
 MOE_INTER = FLASH.moe_intermediate_size
 MX_GROUP = FLASH.weight_block_size[0]
-TOPK = DSPARK_NUM_EXPERTS_PER_TOK
 
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
@@ -231,8 +240,8 @@ def dspark_proj_tiling(rows: int) -> tuple[int, int, int, int]:
 @pl.jit.inline(auto_scope=False)
 def _quantize_context(
     target_hidden: pl.Tensor,
-    payload: pl.Tensor,
-    scales: pl.Tensor,
+    payload: pl.Tensor[[PROJ_ROWS_DYN, MAIN_IN], pl.FP8E4M3FN],
+    scales: pl.Tensor[[PROJ_SCALE_ROWS_DYN, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0],
     num_tokens: pl.Scalar[pl.INDEX],
     padded_rows: pl.Scalar[pl.INDEX],
     worker: pl.Scalar[pl.INDEX],
@@ -571,9 +580,9 @@ def dspark_metadata(
             pl.store(pl.set_validshape(row_ids, 1, valid), [0, start], flat_proposal_rows)
 
         if core == 0:
-            offsets = pl.tile.full([1, DECODE_BATCH], pl.INT32, 0)
+            offsets = pl.tile.full([1, (DECODE_BATCH + 7) // 8 * 8], pl.INT32, 0)
             stopped = pl.tile.full([1, (DECODE_BATCH + 31) // 32 * 32], pl.INT8, 0)
-            pl.store(offsets, [0, 0], flat_offsets)
+            pl.store(pl.set_validshape(offsets, 1, DECODE_BATCH), [0, 0], flat_offsets)
             pl.store(pl.set_validshape(stopped, 1, DECODE_BATCH), [0, 0], flat_stopped)
 
         # Per-request anchor and unique physical pool write slot.
@@ -798,6 +807,9 @@ def dspark_query(
     moe_workspace: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     submitted_requests: pl.Scalar[pl.INDEX],
+    draft_eplb_l2p: pl.Tensor,
+    draft_eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     # MOE_TOKENS must cover batch * DSPARK_QUERY_WIDTH query rows.
     padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
@@ -822,7 +834,7 @@ def dspark_query(
     batch = pl.tensor.dim(anchor_ids, 0)
     query_tokens = batch * DSPARK_QUERY_WIDTH
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, query_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     attention_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     attn_norm = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
@@ -899,10 +911,17 @@ def dspark_query(
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
         with pl.graph("draft_megamoe"):
-            moe_indices, moe_weights = route_decode_megamoe(
-                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
-                N_LOCAL_EXPERTS, TOPK,
-            )
+            if use_eplb:
+                moe_indices, moe_weights = route_decode_megamoe_eplb(
+                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
+                    draft_eplb_l2p, draft_eplb_rc, rank, layer,
+                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
+                )
+            else:
+                moe_indices, moe_weights = route_decode_megamoe(
+                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
+                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+                )
             megamoe(
                 moe_indices, ffn_input, moe_weights, moe_output,
                 layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
@@ -1356,6 +1375,100 @@ def golden_context_kv(values):
                 cache[rank, layer].view(-1, WINDOW_CACHE_BYTES)[slots[active]] = packed
 
 
+@pl.jit(auto_scope=False)
+def _validate_draft_metadata(
+    slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
+    state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
+    draft_rope_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
+    padded_slots: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT32]],
+    padded_indices: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32]],
+    submitted_requests: pl.Scalar[pl.INDEX],
+) -> None:
+    """Expose draft slots and history indices from the production metadata kernel."""
+    block_tables.bind_dynamic(1, B_DYN)
+    block_tables.bind_dynamic(2, TABLE_DYN)
+    draft_rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
+    request_rows = pl.tensor.dim(block_tables, 1)
+    anchor_ids = pl.create_tensor([request_rows], dtype=pl.INT64)
+    first_positions = pl.create_tensor([request_rows], dtype=pl.INT32)
+    proposal_rows = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+    markov_initial = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_offsets = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_slots = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
+    proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
+    qkv_positions = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+    rope_cos = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
+    rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
+    pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+    dspark_metadata(
+        slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
+        anchor_ids, first_positions, proposal_rows,
+        markov_initial, markov_offsets, markov_slots, markov_stopped, proposal_owner,
+        padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
+        submitted_requests,
+    )
+
+
+def _build_draft_metadata_specs():
+    """Build two live requests with distinct draft pages per layer and request."""
+    from golden import ScalarSpec, TensorSpec
+
+    requests, table_rows, table_pages = 2, 3, 3
+    rope_rows = (table_pages + 1) * BLOCK_SIZE
+    table_shape = [DSPARK_DRAFT_LAYERS, table_rows, table_pages]
+    block_tables = torch.arange(1, DSPARK_DRAFT_LAYERS * table_rows * table_pages + 1, dtype=torch.int32)
+    block_tables = block_tables.reshape(table_shape)
+    slot_ids = torch.full((DECODE_BATCH,), -1, dtype=torch.int32)
+    slot_ids[:requests] = torch.tensor([1, 0], dtype=torch.int32)
+    generations = torch.zeros(DECODE_BATCH, dtype=torch.int32)
+    generations[:requests] = torch.tensor([1, 2], dtype=torch.int32)
+    live_slots = slot_ids[:requests].long()
+    state_meta = torch.zeros((DECODE_BATCH, REJECTION_STATE_META_WIDTH), dtype=torch.int32)
+    state_meta[live_slots, STATE_VALID] = 1
+    state_meta[live_slots, STATE_GENERATION] = generations[:requests]
+    anchors = torch.tensor([BLOCK_SIZE - 1, table_pages * BLOCK_SIZE - 1], dtype=torch.int32)
+    state_meta[live_slots, STATE_ANCHOR] = anchors
+    state_meta[live_slots, STATE_LIMIT] = rope_rows
+    slots_shape = [DSPARK_DRAFT_LAYERS, MOE_TOKENS]
+    return [
+        TensorSpec("slot_ids", [DECODE_BATCH], torch.int32, init_value=slot_ids),
+        TensorSpec("generations", [DECODE_BATCH], torch.int32, init_value=generations),
+        TensorSpec("state_tokens", [DECODE_BATCH, STATE_TOKEN_WIDTH], torch.int64, init_value=0),
+        TensorSpec("state_meta", list(state_meta.shape), torch.int32, init_value=state_meta),
+        TensorSpec("block_tables", table_shape, torch.int32, init_value=block_tables),
+        TensorSpec("draft_rope_table", [rope_rows, ROPE_DIM], torch.float32, init_value=0),
+        TensorSpec("padded_slots", slots_shape, torch.int32),
+        TensorSpec("padded_indices", [*slots_shape, DSPARK_SWA_INDEX_WIDTH], torch.int32),
+        ScalarSpec("submitted_requests", torch.int64, requests, compile_runtime=True),
+    ]
+
+
+def _golden_draft_metadata(values):
+    """Read reference page IDs directly from the original three-dimensional table."""
+    table = values["block_tables"]
+    table_pages = table.shape[-1]
+    slots = values["padded_slots"].fill_(-1)
+    indices = values["padded_indices"].fill_(-1)
+    for request in range(values["submitted_requests"]):
+        slot = values["slot_ids"][request]
+        anchor = int(values["state_meta"][slot, STATE_ANCHOR])
+        end = anchor + DSPARK_QUERY_WIDTH
+        queries = torch.arange(anchor, end, dtype=torch.int32)
+        history = torch.arange(max(anchor - DSPARK_WINDOW, 0), end, dtype=torch.int32)
+        first_row = request * DSPARK_QUERY_WIDTH
+        rows = slice(first_row, first_row + DSPARK_QUERY_WIDTH)
+        query_pages = table[:, request, queries // BLOCK_SIZE % table_pages]
+        history_pages = table[:, request, history // BLOCK_SIZE % table_pages]
+        slots[:, rows] = query_pages * BLOCK_SIZE + queries % BLOCK_SIZE
+        history_slots = history_pages * BLOCK_SIZE + history % BLOCK_SIZE
+        indices[:, rows, :history.numel()] = history_slots[:, None, :]
+
+
 if __name__ == "__main__":
     from golden import run
     from pypto.ir import DistributedConfig
@@ -1391,3 +1504,17 @@ if __name__ == "__main__":
     print(result)
     if not result.passed:
         raise SystemExit(1)
+
+    if args.runtime_dir is None:
+        metadata_result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_validate_draft_metadata,
+            specs=_build_draft_metadata_specs(),
+            golden_fn=_golden_draft_metadata,
+            config=dict(backend_type=args.platform, execution_mode=False, device_id=devices[0]),
+            compile_only=args.compile_only,
+            rtol=0,
+            atol=0,
+        )
+        if not metadata_result.passed:
+            raise SystemExit(1)
